@@ -34,13 +34,20 @@ def _resolve_runtime_dir() -> str:
 
     bundle_path = os.path.join(BASE_DIR, "vedic_app_bundle.zip")
     target_dir = os.path.join(tempfile.gettempdir(), "vedic_app_runtime")
-    marker = os.path.join(target_dir, ".extracted_ok")
-    if os.path.exists(bundle_path) and not os.path.exists(marker):
-        os.makedirs(target_dir, exist_ok=True)
-        with zipfile.ZipFile(bundle_path, "r") as zf:
-            zf.extractall(target_dir)
-        with open(marker, "w", encoding="utf-8") as f:
-            f.write("ok")
+    if os.path.exists(bundle_path):
+        import hashlib
+        h = hashlib.sha256()
+        with open(bundle_path, "rb") as bf:
+            for chunk in iter(lambda: bf.read(65536), b""):
+                h.update(chunk)
+        zip_sig = h.hexdigest()[:12]
+        marker = os.path.join(target_dir, f".extracted_{zip_sig}")
+        if not os.path.exists(marker):
+            os.makedirs(target_dir, exist_ok=True)
+            with zipfile.ZipFile(bundle_path, "r") as zf:
+                zf.extractall(target_dir)
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(zip_sig)
     return target_dir
 
 
@@ -222,12 +229,13 @@ def get_trinetra_engine():
 
 @st.cache_resource
 def get_trinetra_catalog():
-    from trinetra_config import NIFTY_200, SECTOR_MAP
+    from trinetra_config import FNO_STOCKS, NIFTY_200, SECTOR_MAP
     try:
         from stock_models import JK_ASTRO_MODELS
     except Exception:
         JK_ASTRO_MODELS = {}
-    return NIFTY_200, SECTOR_MAP, JK_ASTRO_MODELS
+    unified = sorted(set(FNO_STOCKS) | set(NIFTY_200))
+    return unified, SECTOR_MAP, JK_ASTRO_MODELS
 
 
 @st.cache_resource
@@ -244,21 +252,144 @@ def init_astro_outlook_db():
     return True
 
 
+def select_nse_stock_widget(
+    key_prefix: str,
+    stock_universe: list,
+    sector_map: dict = None,
+    default_symbol: str = "RELIANCE",
+) -> str:
+    """
+    Unified stock selector supporting:
+    1) All F&O / Nifty 200 dropdown (with optional sector filter & lot size)
+    2) Typing ANY NSE stock name or symbol across 2,641+ NSE equities
+    """
+    import nse_data
+
+    mode = st.radio(
+        "Stock Selection Mode",
+        ["📋 All F&O Stocks", "🔍 Type Any NSE Stock (Name or Symbol)"],
+        horizontal=True,
+        key=f"{key_prefix}_mode",
+    )
+
+    if mode.startswith("🔍"):
+        c_q, c_m = st.columns([1.2, 1.8])
+        with c_q:
+            q = st.text_input(
+                "Type NSE Stock Name or Symbol",
+                value=st.session_state.get(f"{key_prefix}_typed", default_symbol),
+                placeholder="e.g. RELIANCE, TATA, SUZLON, ANANDRATHI, HYUNDAI",
+                key=f"{key_prefix}_typed_input",
+            ).strip()
+        matches = nse_data.search_nse_stocks(q or default_symbol, fno_only=False, limit=30)
+        with c_m:
+            if matches:
+                labels = [
+                    f"{m['symbol']} — {m['name']} {'[F&O Lot ' + str(m['lot_size']) + ']' if m.get('is_fno') else '[NSE]'}"
+                    for m in matches
+                ]
+                chosen_lbl = st.selectbox(
+                    f"Select Matching NSE Stock ({len(matches)} matches)",
+                    labels,
+                    index=0,
+                    key=f"{key_prefix}_match_select",
+                )
+                symbol = matches[labels.index(chosen_lbl)]["symbol"]
+            else:
+                symbol, _ = nse_data.resolve_nse_symbol(q or default_symbol)
+                st.caption(f"Using custom NSE symbol: `{symbol}.NS`")
+        return symbol
+
+    # Mode 1: All F&O Stocks (with optional sector filter)
+    fno_set = set(nse_data.get_fno_stocks_list() or stock_universe)
+    base_pool = sorted(fno_set | set(stock_universe))
+    if sector_map:
+        all_sectors = ["ALL F&O STOCKS"] + list(sector_map.keys())
+        col_sec, col_sym = st.columns([1, 1.4])
+        with col_sec:
+            selected_sector = st.selectbox("Sector Filter", all_sectors, key=f"{key_prefix}_sector")
+        if selected_sector == "ALL F&O STOCKS":
+            stock_choices = base_pool
+        else:
+            stock_choices = sorted(sector_map.get(selected_sector, base_pool))
+        with col_sym:
+            def_sym = st.session_state.get(f"{key_prefix}_symbol", default_symbol)
+            if def_sym not in stock_choices:
+                def_sym = stock_choices[0]
+            symbol = st.selectbox(
+                f"Select F&O Stock ({len(stock_choices)})",
+                stock_choices,
+                index=stock_choices.index(def_sym),
+                key=f"{key_prefix}_stock_select",
+            )
+    else:
+        def_sym = default_symbol if default_symbol in base_pool else base_pool[0]
+        symbol = st.selectbox(
+            f"Select F&O Stock ({len(base_pool)})",
+            base_pool,
+            index=base_pool.index(def_sym),
+            key=f"{key_prefix}_stock_select",
+        )
+
+    eq_meta = nse_data.get_equity_meta(symbol)
+    if eq_meta:
+        lot_str = f" | F&O Lot: `{eq_meta['lot_size']}`" if eq_meta.get("is_fno") and eq_meta.get("lot_size") else ""
+        st.caption(f"🏢 **{eq_meta['name']}**{lot_str}")
+    return symbol
+
+
 def calculate_trade_levels(symbol: str) -> dict:
-    """Compute Gann Sq9 + Pivot/VWAP + SMC + RSI + ADX trade levels."""
-    import yfinance as yf
+    """Compute Gann Sq9 + Pivot/VWAP + SMC + RSI + ADX trade levels using live accurate NSE data."""
+    from nse_data import fetch_live_market_data
 
-    ticker = yf.Ticker(f"{symbol}.NS")
-    h = ticker.history(period="1y").dropna(subset=["Close", "High", "Low"]).copy()
+    quote = fetch_live_market_data(symbol, period="1y")
+    if not quote:
+        raise ValueError(f"Could not fetch live NSE market data for '{symbol}'. Check the NSE symbol and retry.")
 
-    if h.empty or len(h) < 200:
-        raise ValueError("Insufficient historical price data (need 200+ candles).")
+    h = quote.get("df")
+    ltp = round(float(quote["price"]), 2)
+    if h is None or h.empty or len(h) < 15:
+        # Minimal fallback if stock just listed (< 15 days) or BhavCopy-only
+        b_entry = round(ltp * 1.001, 2)
+        b_sl = round(float(quote.get("low", ltp * 0.98)), 2)
+        s_entry = round(ltp * 0.999, 2)
+        s_sl = round(float(quote.get("high", ltp * 1.02)), 2)
+        return {
+            "symbol": quote["symbol"],
+            "company_name": quote.get("company_name", quote["symbol"]),
+            "current_price": ltp,
+            "change": quote.get("change", 0.0),
+            "change_pct": quote.get("change_pct", 0.0),
+            "vwap": ltp,
+            "pivot": ltp,
+            "signal": "WAIT",
+            "trend": "NEW LISTING",
+            "smc": "NEUTRAL",
+            "rsi": 50.0,
+            "adx": 20.0,
+            "buy_level": b_entry,
+            "buy_sl": b_sl,
+            "buy_tgt1": round((math.sqrt(b_entry) + 0.125) ** 2, 2),
+            "buy_tgt2": round((math.sqrt(b_entry) + 0.250) ** 2, 2),
+            "buy_tgt3": round((math.sqrt(b_entry) + 0.375) ** 2, 2),
+            "sell_level": s_entry,
+            "sell_sl": s_sl,
+            "sell_tgt1": round((math.sqrt(s_entry) - 0.125) ** 2, 2),
+            "sell_tgt2": round((math.sqrt(s_entry) - 0.250) ** 2, 2),
+            "sell_tgt3": round((math.sqrt(s_entry) - 0.375) ** 2, 2),
+            "smas": [ltp, ltp, ltp, ltp],
+            "as_of": quote.get("as_of", ""),
+            "source": quote.get("source", ""),
+        }
+
+    h = h.dropna(subset=["Close", "High", "Low"]).copy()
 
     d = h["Close"].diff()
     g = (d.where(d > 0, 0)).rolling(14).mean()
     l = (-d.where(d < 0, 0)).rolling(14).mean()
-    h["RSI"] = 100 - (100 / (1 + (g / l)))
-    rsi_val = round(float(h["RSI"].iloc[-1]), 2)
+    h["RSI"] = 100 - (100 / (1 + (g / l.replace(0, np.nan))))
+    rsi_raw = h["RSI"].iloc[-1]
+    rsi_val = round(float(rsi_raw), 2) if pd.notna(rsi_raw) else 50.0
 
     v_avg = h["Volume"].rolling(10).mean().iloc[-1]
     v_now = h["Volume"].iloc[-1]
@@ -283,23 +414,24 @@ def calculate_trade_levels(symbol: str) -> dict:
     h["+DM"] = np.where((h["UM"] > h["DM"]) & (h["UM"] > 0), h["UM"], 0)
     h["-DM"] = np.where((h["DM"] > h["UM"]) & (h["DM"] > 0), h["DM"], 0)
 
-    tr_s = h["TR"].rolling(14).mean()
+    tr_s = h["TR"].rolling(14).mean().replace(0, np.nan)
     pdi = 100 * (h["+DM"].rolling(14).mean() / tr_s)
     mdi = 100 * (h["-DM"].rolling(14).mean() / tr_s)
-    dx = 100 * np.abs(pdi - mdi) / (pdi + mdi)
-    adx_val = round(float(dx.rolling(14).mean().iloc[-1]), 2)
+    dx = 100 * np.abs(pdi - mdi) / (pdi + mdi).replace(0, np.nan)
+    adx_raw = dx.rolling(14).mean().iloc[-1]
+    adx_val = round(float(adx_raw), 2) if pd.notna(adx_raw) else 20.0
 
-    sma10 = float(h["Close"].rolling(10).mean().iloc[-1])
-    sma20 = float(h["Close"].rolling(20).mean().iloc[-1])
-    sma50 = float(h["Close"].rolling(50).mean().iloc[-1])
-    sma200 = float(h["Close"].rolling(200).mean().iloc[-1])
+    sma10 = float(h["Close"].rolling(min(10, len(h))).mean().iloc[-1])
+    sma20 = float(h["Close"].rolling(min(20, len(h))).mean().iloc[-1])
+    sma50 = float(h["Close"].rolling(min(50, len(h))).mean().iloc[-1])
+    sma200 = float(h["Close"].rolling(200).mean().iloc[-1]) if len(h) >= 200 else sma50
 
     pd_ = h.iloc[-2]
     td = h.iloc[-1]
-    ltp = round(float(td["Close"]), 2)
+    ltp = round(float(quote["price"]), 2)
 
     dp = float((pd_["High"] + pd_["Low"] + pd_["Close"]) / 3)
-    vw = float((td["High"] + td["Low"] + td["Close"]) / 3)
+    vw = float((td["High"] + td["Low"] + ltp) / 3)
 
     trend = "SIDEWAYS"
     if ltp > sma50:
@@ -322,8 +454,11 @@ def calculate_trade_levels(symbol: str) -> dict:
     targets_sell = [round((math.sqrt(s_entry) - (i * 0.125)) ** 2, 2) for i in range(1, 4)]
 
     return {
-        "symbol": symbol,
+        "symbol": quote["symbol"],
+        "company_name": quote.get("company_name", quote["symbol"]),
         "current_price": ltp,
+        "change": quote.get("change", 0.0),
+        "change_pct": quote.get("change_pct", 0.0),
         "vwap": round(vw, 2),
         "pivot": round(dp, 2),
         "signal": sig,
@@ -342,6 +477,8 @@ def calculate_trade_levels(symbol: str) -> dict:
         "sell_tgt2": targets_sell[1],
         "sell_tgt3": targets_sell[2],
         "smas": [round(sma10, 2), round(sma20, 2), round(sma50, 2), round(sma200, 2)],
+        "as_of": quote.get("as_of", ""),
+        "source": quote.get("source", ""),
     }
 
 
@@ -372,35 +509,23 @@ def render_natal_summary(natal: dict):
 def render_trinetra_roadmap_tab(engine, nifty_200, sector_map):
     st.subheader("📊 Market Roadmap (Hybrid Astro + Technical)")
 
-    all_sectors = ["ALL STOCKS"] + list(sector_map.keys())
-    col_sec, col_sym = st.columns([1, 1.4])
-    with col_sec:
-        selected_sector = st.selectbox("Sector Filter", all_sectors, key="roadmap_sector")
+    symbol = select_nse_stock_widget(
+        "roadmap",
+        nifty_200,
+        sector_map=sector_map,
+        default_symbol=st.session_state.get("roadmap_symbol", "RELIANCE"),
+    )
+    st.session_state["roadmap_symbol"] = symbol
 
-    if selected_sector == "ALL STOCKS":
-        stock_choices = sorted(nifty_200)
-    else:
-        stock_choices = sorted(sector_map.get(selected_sector, nifty_200))
-
-    default_sym = st.session_state.get("roadmap_symbol", "RELIANCE")
-    if default_sym not in stock_choices:
-        default_sym = stock_choices[0]
-
-    with col_sym:
-        symbol = st.selectbox(
-            "Select Stock",
-            stock_choices,
-            index=stock_choices.index(default_sym),
-            key="roadmap_stock_select",
-        )
-
-    col_opt, col_btn = st.columns([1.4, 1])
+    col_opt, col_btn, col_ref = st.columns([1.3, 1.1, 0.9])
     with col_opt:
-        include_tech = st.checkbox("Fetch Live Price & Technicals (yfinance)", value=True)
+        include_tech = st.checkbox("Fetch Live Price & Technicals (NSE / Yahoo)", value=True, key="roadmap_include_tech")
     with col_btn:
         run_btn = st.button("🚀 Analyze Roadmap (90 Days)", type="primary", use_container_width=True)
+    with col_ref:
+        refresh_btn = st.button("🔄 Refresh Live Price", key="roadmap_refresh_price", use_container_width=True)
 
-    if run_btn or st.session_state.get("roadmap_auto_run") == symbol:
+    if run_btn or refresh_btn or st.session_state.get("roadmap_auto_run") == symbol:
         st.session_state["roadmap_auto_run"] = None
         with st.spinner(f"Analyzing {symbol} (Vedic roadmap + live price)..."):
             tech_data = None
@@ -415,8 +540,8 @@ def render_trinetra_roadmap_tab(engine, nifty_200, sector_map):
 
     roadmap = st.session_state.get("last_roadmap")
     price_data = st.session_state.get("last_price")
-    if not roadmap:
-        st.info("Select a stock and tap **Analyze Roadmap** to view the 90-day Vedic & Technical roadmap.")
+    if not roadmap or roadmap.get("symbol") != symbol:
+        st.info(f"Tap **Analyze Roadmap (90 Days)** to view the live price and 90-day Vedic & Technical roadmap for **{symbol}**.")
         return
 
     status = roadmap["current_status"]
@@ -426,10 +551,15 @@ def render_trinetra_roadmap_tab(engine, nifty_200, sector_map):
     if price_data:
         chg = price_data.get("change_pct", 0.0)
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Live Price", f"₹{price_data['price']:.2f}", f"{chg:+.2f}%")
+        m1.metric("Live Price", f"₹{price_data['price']:,.2f}", f"{chg:+.2f}%")
         m2.metric("Stock Astro", f"{roadmap['today_score']}/100")
         m3.metric("Sector Astro", f"{roadmap.get('sector_score', roadmap['today_score'])}/100")
         m4.metric("Hybrid Score", f"{roadmap.get('hybrid_score', roadmap['today_score'])}/100")
+        if price_data.get("as_of"):
+            st.caption(
+                f"📡 **Price As Of:** `{price_data['as_of']}` | **Source:** `{price_data.get('source', 'Yahoo Finance')}` | "
+                f"**Day Range:** `₹{price_data.get('low', '-')} – ₹{price_data.get('high', '-')}`"
+            )
     else:
         m1, m2 = st.columns(2)
         m1.metric("Stock Astro Score", f"{roadmap['today_score']}/100")
@@ -620,40 +750,59 @@ def render_trinetra_scanner_tab(engine, sector_map):
                 for i, (sym, sc) in enumerate(info["stocks"]):
                     with cols[i % 3]:
                         if st.button(f"{sym} ({sc})", key=f"scan_jump_{sector}_{sym}", use_container_width=True):
+                            st.session_state["roadmap_mode"] = "📋 All F&O Stocks"
+                            st.session_state["roadmap_sector"] = "ALL F&O STOCKS"
+                            st.session_state["roadmap_stock_select"] = sym
                             st.session_state["roadmap_symbol"] = sym
                             st.session_state["roadmap_auto_run"] = sym
                             st.toast(f"Loaded {sym} in Market Roadmap tab!")
 
 
 def render_trinetra_prediction_lab_tab(engine, nifty_200, jk_models):
-    st.subheader("🧪 Vedic Prediction Lab (Pure Astrology)")
-    st.caption("Independent Stock Birth-Chart (Janma Kundali, Dasha, Gochara, Tara Bala) + Sector Mundane Transits.")
+    st.subheader("🧪 Vedic Prediction Lab (Pure Astrology + Live Price)")
+    st.caption("Independent Stock Birth-Chart (Janma Kundali, Dasha, Gochara, Tara Bala) + Sector Mundane Transits for any NSE / F&O stock.")
 
-    modeled = list(jk_models.keys()) if jk_models else []
-    rest = sorted([s for s in nifty_200 if s not in modeled])
-    stock_options = modeled + rest if (modeled or rest) else ["RELIANCE"]
+    symbol = select_nse_stock_widget("pred_lab", nifty_200, sector_map=None, default_symbol="RELIANCE")
+    days = st.select_slider("Timeframe (Days)", options=[7, 15, 30, 45, 60, 90, 180], value=30)
 
-    c1, c2 = st.columns([1.4, 1])
-    with c1:
-        symbol = st.selectbox("Select Stock", stock_options, key="pred_lab_stock")
-    with c2:
-        days = st.select_slider("Timeframe (Days)", options=[7, 15, 30, 45, 60, 90, 180], value=30)
+    c_go, c_ref = st.columns([2.2, 1])
+    with c_go:
+        go_btn = st.button("🚀 Generate Astro Forecast", type="primary", use_container_width=True)
+    with c_ref:
+        ref_btn = st.button("🔄 Refresh Live Price", key="pred_lab_refresh", use_container_width=True)
 
-    if st.button("🚀 Generate Astro Forecast", type="primary", use_container_width=True):
-        with st.spinner(f"Aligning planets for {symbol}..."):
-            r = engine.predict_stock_roadmap(symbol, days_ahead=days, tech_data=None)
+    if go_btn or ref_btn:
+        with st.spinner(f"Aligning planets & fetching live price for {symbol}..."):
+            tech_data = None
+            try:
+                tech_data = engine.evaluate_technical_confirmation(symbol)
+            except Exception:
+                pass
+            r = engine.predict_stock_roadmap(symbol, days_ahead=days, tech_data=tech_data)
             st.session_state["pred_lab_result"] = r
+            st.session_state["pred_lab_price"] = tech_data
 
     r = st.session_state.get("pred_lab_result")
-    if not r:
+    p = st.session_state.get("pred_lab_price")
+    if not r or r.get("symbol") != symbol:
+        st.info(f"Tap **Generate Astro Forecast** to compute the Vedic forecast & live price for **{symbol}**.")
         return
 
     model_info = jk_models.get(r["symbol"], {})
     conf = model_info.get("Confidence", "NATAL + SECTOR")
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Stock Astro Score", f"{r['today_score']}/100")
-    m2.metric(f"Sector ({r['sector']})", f"{r.get('sector_score', r['today_score'])}/100")
-    m3.metric("Ruler / Model", f"{r.get('ruler', '-')} | {conf}")
+    if p:
+        m0, m1, m2, m3 = st.columns(4)
+        m0.metric("Live Price", f"₹{p['price']:,.2f}", f"{p.get('change_pct', 0.0):+.2f}%")
+        m1.metric("Stock Astro Score", f"{r['today_score']}/100")
+        m2.metric(f"Sector ({r['sector']})", f"{r.get('sector_score', r['today_score'])}/100")
+        m3.metric("Ruler / Model", f"{r.get('ruler', '-')} | {conf}")
+        if p.get("as_of"):
+            st.caption(f"📡 **Price As Of:** `{p['as_of']}` via `{p.get('source', 'Yahoo Finance')}`")
+    else:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Stock Astro Score", f"{r['today_score']}/100")
+        m2.metric(f"Sector ({r['sector']})", f"{r.get('sector_score', r['today_score'])}/100")
+        m3.metric("Ruler / Model", f"{r.get('ruler', '-')} | {conf}")
 
     active_risks = list(r.get("active_risks", []))
     if active_risks:
@@ -690,14 +839,18 @@ def render_trinetra_prediction_lab_tab(engine, nifty_200, jk_models):
 
 def render_trinetra_trade_levels_tab(nifty_200):
     st.subheader("🎯 What To Do — Automated Trade Levels")
-    st.caption("Gann Square of 9 + Pivot/VWAP + Smart Money Concept + RSI + ADX.")
+    st.caption("Gann Square of 9 + Pivot/VWAP + Smart Money Concept + RSI + ADX for all F&O & NSE stocks.")
 
-    stock_list = sorted(nifty_200)
-    default_idx = stock_list.index("RELIANCE") if "RELIANCE" in stock_list else 0
-    symbol = st.selectbox("Select Stock (NIFTY 200)", stock_list, index=default_idx, key="tl_stock")
+    symbol = select_nse_stock_widget("tl", nifty_200, sector_map=None, default_symbol="RELIANCE")
 
-    if st.button("⚡ Generate Levels", type="primary", use_container_width=True):
-        with st.spinner(f"Analyzing market structure for {symbol}..."):
+    c_gen, c_ref = st.columns([2.2, 1])
+    with c_gen:
+        gen_btn = st.button("⚡ Generate Levels", type="primary", use_container_width=True)
+    with c_ref:
+        ref_btn = st.button("🔄 Refresh Live Price", key="tl_refresh_price", use_container_width=True)
+
+    if gen_btn or ref_btn:
+        with st.spinner(f"Fetching live NSE price & analyzing market structure for {symbol}..."):
             try:
                 data = calculate_trade_levels(symbol)
                 st.session_state["last_tl_data"] = data
@@ -705,16 +858,19 @@ def render_trinetra_trade_levels_tab(nifty_200):
                 st.error(f"❌ Error calculating levels: {exc}")
 
     d = st.session_state.get("last_tl_data")
-    if not d:
+    if not d or d.get("symbol") != symbol:
+        st.info(f"Tap **Generate Levels** to fetch the live price and Gann Sq9 trade levels for **{symbol}**.")
         return
 
     sig_cls = "trinetra-buy" if d["signal"] == "BUY" else ("trinetra-sell" if d["signal"] == "SELL" else "trinetra-neutral")
     badge_cls = "badge-buy" if d["signal"] == "BUY" else ("badge-sell" if d["signal"] == "SELL" else "badge-neutral")
+    chg_pct = d.get("change_pct", 0.0)
+    as_of_str = f" &nbsp;|&nbsp; As Of: {d['as_of']} ({d.get('source', '')})" if d.get("as_of") else ""
     st.markdown(
         f"""
         <div class="trinetra-banner {sig_cls}">
-            <div style="font-size: 0.9rem; color: #94A3B8;">{d['symbol']} &nbsp;|&nbsp; Pivot: {d['pivot']} &nbsp;|&nbsp; VWAP: {d['vwap']}</div>
-            <div class="{badge_cls}" style="font-size: 1.5rem; margin-top: 4px;">CMP: ₹{d['current_price']} &nbsp;|&nbsp; STATUS: {d['signal']}</div>
+            <div style="font-size: 0.9rem; color: #94A3B8;">{d['symbol']} ({d.get('company_name', d['symbol'])}) &nbsp;|&nbsp; Pivot: {d['pivot']} &nbsp;|&nbsp; VWAP: {d['vwap']}{as_of_str}</div>
+            <div class="{badge_cls}" style="font-size: 1.5rem; margin-top: 4px;">CMP: ₹{d['current_price']:,.2f} ({chg_pct:+.2f}%) &nbsp;|&nbsp; STATUS: {d['signal']}</div>
         </div>
         """,
         unsafe_allow_html=True,
